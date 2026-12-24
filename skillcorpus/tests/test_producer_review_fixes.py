@@ -93,6 +93,88 @@ def test_r2_full_batch_ok():
         assert out is not None and len(out) == 4, prov
 
 
+def test_r2_malformed_indices_and_dimensions_rejected():
+    """Duplicate/missing/invalid OpenAI indices and wrong-dim/non-finite vectors must return None."""
+    import urllib.request
+    import time
+
+    bad_payloads = [
+        # Duplicate index 0 (same length as batch, would silently misalign text 1)
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 0, "embedding": [1.0] * DIM}]},
+        # Out-of-range index 2 for batch size 2
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 2, "embedding": [1.0] * DIM}]},
+        # Negative index
+        {"data": [{"index": -1, "embedding": [0.0] * DIM}, {"index": 0, "embedding": [1.0] * DIM}]},
+        # Missing index key on all items or partial items
+        {"data": [{"embedding": [0.0] * DIM}, {"embedding": [1.0] * DIM}]},
+        {"data": [{"embedding": [0.0] * DIM}, {"index": 1, "embedding": [1.0] * DIM}]},
+        # Invalid index types (None, bool, str)
+        {"data": [{"index": None, "embedding": [0.0] * DIM}, {"index": 1, "embedding": [1.0] * DIM}]},
+        {"data": [{"index": False, "embedding": [0.0] * DIM}, {"index": True, "embedding": [1.0] * DIM}]},
+        {"data": [{"index": "0", "embedding": [0.0] * DIM}, {"index": 1, "embedding": [1.0] * DIM}]},
+        # Wrong vector dimension
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 1, "embedding": [1.0] * (DIM - 1)}]},
+        # Null embedding vector
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 1, "embedding": None}]},
+        # Non-finite values (NaN, +inf, -inf)
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 1, "embedding": [float("nan")] + [0.0] * (DIM - 1)}]},
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 1, "embedding": [float("inf")] + [0.0] * (DIM - 1)}]},
+        {"data": [{"index": 0, "embedding": [0.0] * DIM}, {"index": 1, "embedding": [float("-inf")] + [0.0] * (DIM - 1)}]},
+    ]
+    orig_opener, orig_sleep = urllib.request.build_opener, time.sleep
+    time.sleep = lambda *a, **k: None
+    try:
+        for payload in bad_payloads:
+            class _BadOpener:
+                def open(self, req, timeout=None, _p=payload):
+                    return _FakeResp(_p)
+
+            urllib.request.build_opener = lambda *a, _o=_BadOpener(), **k: _o
+            cli = embed_mod.EmbeddingClient(
+                base_url="http://x:1/v1", batch_size=2, dim=DIM,
+                provider="openai_compatible", model="m",
+            )
+            assert cli.embed_batch(["a", "b"], _skip_avail_check=True) is None, payload
+    finally:
+        urllib.request.build_opener = orig_opener
+        time.sleep = orig_sleep
+
+
+def test_r2_out_of_order_openai_indices_reordered():
+    """Valid out-of-order OpenAI responses must be reordered to match input text order."""
+    import urllib.request
+    import time
+
+    v0 = [0.0] * DIM
+    v1 = [1.0] * DIM
+    v2 = [2.0] * DIM
+    payload = {
+        "data": [
+            {"index": 2, "embedding": v2},
+            {"index": 0, "embedding": v0},
+            {"index": 1, "embedding": v1},
+        ]
+    }
+
+    class _OutOfOrderOpener:
+        def open(self, req, timeout=None):
+            return _FakeResp(payload)
+
+    orig_opener, orig_sleep = urllib.request.build_opener, time.sleep
+    urllib.request.build_opener = lambda *a, **k: _OutOfOrderOpener()
+    time.sleep = lambda *a, **k: None
+    try:
+        cli = embed_mod.EmbeddingClient(
+            base_url="http://x:1/v1", batch_size=4, dim=DIM,
+            provider="openai_compatible", model="m",
+        )
+        out = cli.embed_batch(["a", "b", "c"], _skip_avail_check=True)
+        assert out == [v0, v1, v2], out
+    finally:
+        urllib.request.build_opener = orig_opener
+        time.sleep = orig_sleep
+
+
 def test_is_available_caches_negative_probe():
     """A down endpoint must be probed at most once per TTL, not on every call
     (otherwise a build against a dead endpoint pays one 5s probe per skill)."""
@@ -151,6 +233,8 @@ def test_r7_reinsert_no_faiss_dup():
 if __name__ == "__main__":
     test_r2_short_batch_returns_none()
     test_r2_full_batch_ok()
+    test_r2_malformed_indices_and_dimensions_rejected()
+    test_r2_out_of_order_openai_indices_reordered()
     test_is_available_caches_negative_probe()
     test_r1_rebuild_alignment()
     test_r7_reinsert_no_faiss_dup()

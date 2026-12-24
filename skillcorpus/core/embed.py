@@ -20,6 +20,7 @@ skips storing vectors (dedup falls back to content_hash / name_hash).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 
@@ -129,10 +130,8 @@ class EmbeddingClient:
                 headers=self._headers(),
             )
             resp = opener.open(req, timeout=5)
-            vecs = extract(_json.loads(resp.read()))
-            self._available = (isinstance(vecs, list) and len(vecs) == 1
-                               and isinstance(vecs[0], list)
-                               and len(vecs[0]) == self.dim)
+            vecs = self._validate_vectors(extract(_json.loads(resp.read()), 1), 1)
+            self._available = len(vecs) == 1
         except Exception:
             # Unreachable — record the failure time and back off for _PROBE_TTL_S
             # (a blip must not disable embeddings for the whole build, but we must
@@ -148,10 +147,64 @@ class EmbeddingClient:
         results = self.embed_batch([text], _skip_avail_check=True)
         return results[0] if results else None
 
+    @staticmethod
+    def _extract_openai_vecs(payload: object, expect_len: int) -> list[list[float]]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ConnectionError(
+                "embed endpoint returned malformed payload (missing data list)"
+            )
+        data = payload["data"]
+        if len(data) != expect_len:
+            raise ConnectionError(
+                f"embed endpoint returned {len(data)} vectors for "
+                f"{expect_len} texts (partial/malformed response)"
+            )
+        ordered: list | None = [None] * expect_len
+        for pos, item in enumerate(data):
+            if not isinstance(item, dict) or "embedding" not in item:
+                raise ConnectionError(
+                    f"embed endpoint returned malformed item at position {pos}"
+                )
+            idx = item.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < expect_len):
+                raise ConnectionError(
+                    f"embed endpoint returned invalid index {idx!r} for batch size {expect_len}"
+                )
+            if ordered[idx] is not None:
+                raise ConnectionError(
+                    f"embed endpoint returned duplicate index {idx} for batch size {expect_len}"
+                )
+            ordered[idx] = item["embedding"]
+        return ordered
+
+    def _validate_vectors(self, vecs: object, expect_len: int) -> list[list[float]]:
+        if not isinstance(vecs, list) or len(vecs) != expect_len:
+            got = len(vecs) if isinstance(vecs, list) else "non-list"
+            raise ConnectionError(
+                f"embed endpoint returned {got} vectors for "
+                f"{expect_len} texts (partial/malformed response)"
+            )
+        for pos, vec in enumerate(vecs):
+            if (
+                not isinstance(vec, list)
+                or len(vec) != self.dim
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(v)
+                    for v in vec
+                )
+            ):
+                raise ConnectionError(
+                    f"embed endpoint returned invalid vector at index {pos} "
+                    f"(expected finite list of dim {self.dim})"
+                )
+        return vecs
+
     def _endpoint(self):
         """Return ``(url, build_body, extract_vecs)`` for the configured provider.
 
-        ``build_body(chunk)`` builds the request JSON and ``extract_vecs(payload)``
+        ``build_body(chunk)`` builds the request JSON and ``extract_vecs(payload, expect_len)``
         pulls the list of vectors out of the response, so the two wire protocols
         share one POST/retry path.
         """
@@ -161,11 +214,10 @@ class EmbeddingClient:
                 base = base[:-3]
             return (f"{base}/embed",
                     lambda chunk: {"texts": chunk},
-                    lambda p: p.get("embeddings"))
+                    lambda p, _n: p.get("embeddings") if isinstance(p, dict) else None)
         return (f"{base}/embeddings",
                 lambda chunk: {"input": chunk, "model": self.model},
-                lambda p: [r["embedding"]
-                          for r in sorted(p["data"], key=lambda d: d.get("index", 0))])
+                self._extract_openai_vecs)
 
     def _post_chunk(self, opener, url, body, expect_len, extract):
         """POST one chunk with retry/backoff; return its vectors.
@@ -185,13 +237,9 @@ class EmbeddingClient:
             try:
                 req = urllib.request.Request(url, data=data, headers=self._headers())
                 resp = opener.open(req, timeout=self.timeout)
-                vecs = extract(_json.loads(resp.read()))
-                if not isinstance(vecs, list) or len(vecs) != expect_len:
-                    got = len(vecs) if isinstance(vecs, list) else "non-list"
-                    raise ConnectionError(
-                        f"embed endpoint returned {got} vectors for "
-                        f"{expect_len} texts (partial/malformed response)"
-                    )
+                vecs = self._validate_vectors(
+                    extract(_json.loads(resp.read()), expect_len), expect_len
+                )
                 return vecs
             except (urllib.error.URLError, ConnectionError, OSError,
                     KeyError, TypeError) as e:
